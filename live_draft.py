@@ -600,10 +600,11 @@ def set_autostart(enabled: bool, watch_args: str = "--watch") -> Path | None:
         python = sys.executable
         pythonw = str(Path(python).with_name("pythonw.exe"))
         exe = pythonw if Path(pythonw).is_file() else python
+        log = Path(os.environ.get("TEMP", Path.home())) / "osu-live-draft.log"
         cmd.parent.mkdir(parents=True, exist_ok=True)
         cmd.write_text(
             "@echo off\r\n"
-            f'start "" "{exe}" "{script_path()}" {watch_args}\r\n',
+            f'"{exe}" "{script_path()}" {watch_args} >> "{log}" 2>&1\r\n',
             encoding="utf-8",
         )
         return cmd
