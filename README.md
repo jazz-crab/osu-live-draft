@@ -50,7 +50,7 @@ The GUI has a **«Автозапуск с Windows»** checkbox. It creates/remov
 - Big notes (big don/kat) are not generated; add them by hand.
 - One note per snapped tick: overlapping presses are merged.
 - The draft is a draft. Expect to clean up patterns, missing kat, and stray notes in the editor.
-- If audio auto-detection fails, pass `--audio path/to/song.mp3`.
+- Audio auto-detection can be ambiguous: osu!'s file store keeps files by content hash and doesn't preserve which audio belongs to which `.osu`. When several candidates match, the tool refuses instead of guessing. Pick the audio manually in the GUI, or pass `--audio path/to/song.mp3`. The easiest way to get the exact audio is to open the beatmap in the lazer editor and use `File > Edit externally` - the song file is in that folder.
 - If the beatmap isn't found (e.g. you play osu!stable maps), pass `--songs-dir path/to/osu!/Songs`.
 
 ## Why not a button inside osu!?

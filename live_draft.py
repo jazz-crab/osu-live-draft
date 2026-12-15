@@ -332,6 +332,59 @@ def _normalise(value: str) -> str:
     return " ".join(value.split())
 
 
+_MP3_BITRATES = {
+    (1, 3): [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    (1, 2): [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+    (1, 1): [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+    (2, 3): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    (2, 2): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    (2, 1): [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+}
+_MP3_SAMPLERATES = {1: [44100, 48000, 32000], 2: [22050, 24000, 16000], 25: [11025, 12000, 8000]}
+
+
+def mp3_duration(data: bytes) -> float:
+    """Approximate duration in seconds by walking MPEG frames."""
+    pos = 0
+    if data[:3] == b"ID3":
+        pos = 10 + ((data[6] & 0x7F) << 21 | (data[7] & 0x7F) << 14 | (data[8] & 0x7F) << 7 | (data[9] & 0x7F))
+    total = 0.0
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF or (data[pos + 1] & 0xE0) != 0xE0:
+            pos += 1
+            continue
+        ver_bits = (data[pos + 1] >> 3) & 3
+        layer_bits = (data[pos + 1] >> 1) & 3
+        if ver_bits == 1 or layer_bits == 0:
+            pos += 1
+            continue
+        version = {3: 1, 2: 2, 0: 25}[ver_bits]
+        layer = 4 - layer_bits
+        br_idx = (data[pos + 2] >> 4) & 0xF
+        sr_idx = (data[pos + 2] >> 2) & 3
+        padding = (data[pos + 2] >> 1) & 1
+        if br_idx in (0, 15) or sr_idx == 3:
+            pos += 1
+            continue
+        bitrate = _MP3_BITRATES[(1 if version == 1 else 2, layer)][br_idx] * 1000
+        samplerate = _MP3_SAMPLERATES[version][sr_idx]
+        if layer == 3:
+            spf = 1152 if version == 1 else 576
+            flen = int(spf / 8 * bitrate / samplerate) + padding
+        elif layer == 2:
+            spf = 1152
+            flen = int(144 * bitrate / samplerate) + padding
+        else:
+            spf = 384
+            flen = int(12 * bitrate / samplerate + padding) * 4
+        if flen <= 0:
+            pos += 1
+            continue
+        total += spf / samplerate
+        pos += flen
+    return total
+
+
 def _matches(a: str, b: str) -> bool:
     a, b = _normalise(a), _normalise(b)
     if not a or not b:
@@ -339,39 +392,53 @@ def _matches(a: str, b: str) -> bool:
     return a == b or a in b or b in a
 
 
-def find_audio(files_dir: Path, beatmap: BeatmapFile, osu_mtime: float) -> Path | None:
-    """Match the audio file in the store by ID3 artist/title tags."""
-    best: tuple[int, float, Path] | None = None
+def find_audio(files_dir: Path, beatmap: BeatmapFile, osu_mtime: float, min_duration: float = 0.0) -> Path:
+    """Match the audio file in the store by ID3 artist/title tags.
+
+    Raises when the match is ambiguous instead of silently picking a wrong song.
+    """
+    candidates: list[tuple[int, float, Path, float, list[str], list[str]]] = []
     for p in iter_file_store(files_dir):
         try:
             if p.stat().st_size < 200_000:
                 continue
-            head = p.open("rb").read(4)
+            data = p.read_bytes()
         except OSError:
             continue
-        if not (head[:3] == b"ID3" or (len(head) > 1 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)):
+        if not (data[:3] == b"ID3" or (len(data) > 1 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)):
             continue
-        tag = read_id3_tag(p)
-        if tag is None:
-            continue
-        tags = read_id3_text_fields(tag)
+        tags = read_id3_text_fields(data)
         artists = tags.get("TPE1", [])
         titles = tags.get("TIT2", [])
-        score = 0
-        if any(_matches(x, beatmap.artist) or _matches(x, beatmap.artist_unicode) for x in artists):
-            score += 2
-        if any(_matches(x, beatmap.title) or _matches(x, beatmap.title_unicode) for x in titles):
-            score += 2
+        artist_ok = any(_matches(x, beatmap.artist) or _matches(x, beatmap.artist_unicode) for x in artists)
+        title_ok = any(_matches(x, beatmap.title) or _matches(x, beatmap.title_unicode) for x in titles)
+        score = (2 if artist_ok else 0) + (3 if title_ok else 0)
         if score == 0:
+            continue
+        duration = mp3_duration(data)
+        if duration and duration < min_duration:
             continue
         try:
             delta = abs(p.stat().st_mtime - osu_mtime)
         except OSError:
             delta = float("inf")
-        key = (score, -delta, p)
-        if best is None or key[:2] > best[:2]:
-            best = key
-    return best[2] if best else None
+        candidates.append((score, -delta, p, duration, artists, titles))
+
+    if not candidates:
+        raise FileNotFoundError("audio file not found. Pass --audio pointing at the song file.")
+
+    candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    top_score = candidates[0][0]
+    top = [c for c in candidates if c[0] == top_score]
+    if top_score < 3 and len(top) > 1:
+        listing = "\n".join(
+            f"  duration {c[3]:.0f}s  {c[2]}  tags: {', '.join(c[4] + c[5]) or '(none)'}" for c in top
+        )
+        raise ValueError(
+            "audio file is ambiguous (the osu! file store doesn't keep the link between .osu and audio).\n"
+            "Pass --audio, or use the audio field in the GUI. Candidates:\n" + listing
+        )
+    return candidates[0][2]
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +516,7 @@ class ConvertResult:
     don: int
     kat: int
     beatmap: str
+    audio: Path
 
 
 def _safe_filename(name: str) -> str:
@@ -489,10 +557,20 @@ def convert_replay(
         if local.is_file():
             audio = local
     if audio is None:
-        audio = find_audio(files_dir, beatmap, osu_path.stat().st_mtime)
-    if audio is None:
-        raise FileNotFoundError(
-            "audio file not found. Pass --audio pointing at the song file."
+        last_object = 0.0
+        section = ""
+        for line in beatmap.text.splitlines():
+            line = line.strip()
+            if line.startswith("["):
+                section = line
+            elif section == "[HitObjects]" and line:
+                try:
+                    last_object = max(last_object, float(line.split(",")[2]))
+                except (IndexError, ValueError):
+                    pass
+        audio = find_audio(
+            files_dir, beatmap, osu_path.stat().st_mtime,
+            min_duration=max(0.0, last_object / 1000 - 1),
         )
 
     notes = presses_to_notes(replay.presses, beatmap.timing, divisor)
@@ -520,6 +598,7 @@ def convert_replay(
         don=sum(1 for _, k in notes if k == DON),
         kat=sum(1 for _, k in notes if k == KAT),
         beatmap=f"{beatmap.artist} - {beatmap.title} [{beatmap.version}]",
+        audio=audio,
     )
 
 
@@ -633,6 +712,7 @@ def run_gui(lazer_dir: Path, out_dir: Path) -> None:
     divisor_var = tk.StringVar(value="4")
     watch_var = tk.BooleanVar(value=False)
     open_var = tk.BooleanVar(value=False)
+    audio_var = tk.StringVar(value="")
     autostart_var = tk.BooleanVar(value=autostart_enabled())
 
     top = ttk.Frame(root, padding=10)
@@ -645,6 +725,10 @@ def run_gui(lazer_dir: Path, out_dir: Path) -> None:
     ttk.Label(top, text="Куда сохранять:").grid(row=1, column=0, sticky="w", pady=4)
     ttk.Entry(top, textvariable=out_var, width=60).grid(row=1, column=1, padx=4)
     ttk.Button(top, text="...", width=3, command=lambda: out_var.set(filedialog.askdirectory() or out_var.get())).grid(row=1, column=2)
+
+    ttk.Label(top, text="Аудио (если подставилось не то):").grid(row=2, column=0, sticky="w", pady=4)
+    ttk.Entry(top, textvariable=audio_var, width=60).grid(row=2, column=1, padx=4)
+    ttk.Button(top, text="...", width=3, command=lambda: audio_var.set(filedialog.askopenfilename(filetypes=[("Audio", "*.mp3 *.ogg *.wav"), ("All files", "*.*")]) or audio_var.get())).grid(row=2, column=2)
 
     opts = ttk.Frame(root, padding=(10, 0))
     opts.pack(fill="x")
@@ -686,11 +770,13 @@ def run_gui(lazer_dir: Path, out_dir: Path) -> None:
             result = convert_replay(
                 replay, Path(lazer_var.get()), Path(out_var.get()),
                 int(divisor_var.get()), open_after=open_var.get(),
+                audio_override=Path(audio_var.get()) if audio_var.get() else None,
             )
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror(APP_NAME, str(exc))
             return
         write_log(f"{result.beatmap}: {result.notes} notes ({result.don} don / {result.kat} kat) -> {result.osz}")
+        write_log(f"audio: {result.audio}")
 
     def toggle_watch():
         nonlocal watcher
@@ -755,6 +841,7 @@ def main(argv: list[str] | None = None) -> int:
             songs_dir=args.songs_dir, audio_override=args.audio, open_after=args.open_after,
         )
         print(f"{result.beatmap}: {result.notes} notes ({result.don} don / {result.kat} kat)")
+        print(f"audio: {result.audio}")
         print(f"-> {result.osz}")
         return 0
 
